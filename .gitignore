@@ -1,3 +1,6 @@
 .DS_Store
 .Rhistory
 rsconnect
+/inst/archive/*
+/inst/extdata/tms/
+/final_figures/

@@ -1345,6 +1345,23 @@ docr_elastic_train_test_parse_diet <- function(final_data,
 }
 
 
+# LASSO coefficients from a pooled bootstrap matrix (draws x variables): median of all draws (zeros included), and
+# median and 95% CI of the selected (nonzero) draws (NA if never selected), with selection count and frequency
+docr_lasso_selected_coefs <- function(coef_bootstrap) {
+  nz_stats <- apply(coef_bootstrap, 2, function(col) {
+    nz <- col[col != 0]
+    c(if (length(nz) == 0) rep(NA_real_, 3) else stats::quantile(nz, c(0.5, 0.025, 0.975), names = FALSE), length(nz))
+  })
+  data.frame(
+    variable = colnames(coef_bootstrap),
+    coef_estimate_all = apply(coef_bootstrap, 2, stats::median),
+    coef_estimate_selected = nz_stats[1, ], ci_lower_selected = nz_stats[2, ], ci_upper_selected = nz_stats[3, ],
+    n_selection = nz_stats[4, ], per_selection = nz_stats[4, ] / nrow(coef_bootstrap),
+    row.names = NULL
+  )
+}
+
+
 # define elastic net model
 docr_elastic_model_fit <- function(i,
                                    X_data,
@@ -1610,4 +1627,131 @@ docr_regularization_paths <- function(model_fit,
   }
 
   return(g)
+}
+
+
+#' GO enrichment per feature group, for proteins, metabolites, and lipid classes
+#'
+#' @description
+#' Runs the Figure 3 enrichment pipelines once per group: proteins via gene
+#' symbol -> Entrez ID and \code{clusterProfiler::enricher()} against MSigDB M5
+#' (GO) gene sets; metabolites (lipids excluded) via
+#' \code{docr_inchikey_enrichment()} (source \code{R/metab_enrichment_IDSLGOA.R}).
+#' Lipids, which are poorly covered by InChIKey GO sets, are instead tested for
+#' enrichment of their \code{Broad_Group} class with the same hypergeometric
+#' test, fold enrichment, and overlap > 3 rule as IDSL GOA. q-values are
+#' computed as in Figure 3. All use only the tested features
+#' (\code{universe_ids}) of that omics type as background, and a group is
+#' tested per omics type only if it has at least \code{min_n} annotated features.
+#'
+#' @param group_df dataframe with \code{feature_id} and one group per feature
+#' @param group_var name of the grouping column in \code{group_df}, as a string
+#' @param universe_ids feature_ids tested (enrichment background)
+#' @param annotation dataframe with \code{feature_id}, \code{modality}, \code{gene_name}, \code{Broad_Group} (Table S1)
+#' @param inchi_key dataframe with \code{feature_id}, \code{inchi_key}
+#' @param go_names_filepath,go_inchi_key_filepath metabolite GO files for \code{docr_inchikey_enrichment()}
+#' @param min_n minimum annotated features per group and omics type to run enrichment
+#'
+#' @returns dataframe with one row per group x term: group column, omics ("P"/"M"/"L"),
+#'   GO_term, Process, Overlap, All, Input, Fold Enrichment, Pvalue, qvalue, Overlap_Compounds
+#'
+#' @export
+docr_go_enrichment <- function(group_df,
+                               group_var,
+                               universe_ids,
+                               annotation,
+                               inchi_key,
+                               go_names_filepath,
+                               go_inchi_key_filepath,
+                               min_n = 10) {
+  # Proteins: tested proteins with an Entrez ID, and MSigDB M5 GO sets
+  prot <- annotation %>%
+    dplyr::filter(feature_id %in% universe_ids, modality == "proteomics", !is.na(gene_name), gene_name != "") %>%
+    dplyr::mutate(entrez_id = suppressMessages(AnnotationDbi::mapIds(
+      org.Mm.eg.db::org.Mm.eg.db, keys = gene_name, column = "ENTREZID", keytype = "SYMBOL", multiVals = "first"
+    ))) %>%
+    dplyr::filter(!is.na(entrez_id))
+  prot_universe <- unique(prot$entrez_id)
+  term2gene <- msigdbr::msigdbr(species = "mouse", db_species = "MM", collection = "M5") %>%
+    dplyr::select(gs_name, ncbi_gene)
+
+  # Metabolites only (lipids excluded): tested features with an InChIKey (fix the stray byte as in Figure 3)
+  metab_ids <- annotation$feature_id[annotation$modality == "metabolomics"]
+  metab <- inchi_key %>%
+    dplyr::filter(feature_id %in% universe_ids, feature_id %in% metab_ids) %>%
+    dplyr::mutate(inchi_key = gsub("\\xca", "E", inchi_key, useBytes = TRUE))
+  metab_universe <- unique(metab$inchi_key)
+
+  # Lipids: tested lipids with a class, tested for Broad_Group enrichment
+  lipid <- annotation %>%
+    dplyr::filter(feature_id %in% universe_ids, modality == "lipidomics", !is.na(Broad_Group), Broad_Group != "")
+
+  # q-values as in Figure 3, falling back to BH if qvalue() can't estimate pi0 (few tests)
+  to_q <- function(p) {
+    tryCatch(qvalue::qvalue(p, lambda = 0.05, pi0.method = "bootstrap")$qvalues,
+             error = function(e) p.adjust(p, method = "BH"))
+  }
+
+  purrr::map_dfr(unique(as.character(group_df[[group_var]])), function(g) {
+    ids <- group_df$feature_id[as.character(group_df[[group_var]]) == g]
+
+    genes_sig <- unique(prot$entrez_id[prot$feature_id %in% ids])
+    res_p <- NULL
+    if (length(genes_sig) >= min_n) {
+      er <- clusterProfiler::enricher(gene = genes_sig, universe = prot_universe, TERM2GENE = term2gene)
+      if (!is.null(er) && nrow(er@result) > 0) {
+        res_p <- er@result %>%
+          dplyr::transmute(
+            omics = "P", GO_term = Description,
+            Process = as.integer(sub("/.*", "", BgRatio)), Overlap = Count,
+            All = length(prot_universe), Input = length(genes_sig),
+            `Fold Enrichment` = FoldEnrichment, Pvalue = pvalue, qvalue,
+            Overlap_Compounds = geneID
+          )
+      }
+    }
+
+    iks_sig <- unique(metab$inchi_key[metab$feature_id %in% ids])
+    res_m <- NULL
+    if (length(iks_sig) >= min_n) {
+      mr <- docr_inchikey_enrichment(
+        input_inchi_vector = iks_sig, go_names_filepath = go_names_filepath,
+        go_inchi_key_filepath = go_inchi_key_filepath, input_universe = metab_universe
+      )
+      if (!is.null(mr) && nrow(mr) > 0) {
+        res_m <- mr %>%
+          dplyr::transmute(
+            omics = "M", GO_term = GO_name, Process, Overlap, All, Input,
+            `Fold Enrichment`, Pvalue, qvalue = to_q(Pvalue),
+            Overlap_Compounds = gsub("\\|", "/", Overlap_Compounds)
+          )
+      }
+    }
+
+    lipids_sig <- unique(lipid$feature_id[lipid$feature_id %in% ids])
+    res_l <- NULL
+    if (length(lipids_sig) >= min_n) {
+      # Same test as IDSL GOA: hypergeometric P(overlap >= xm), fold enrichment (xm / xk) / (pl / xn)
+      xn <- dplyr::n_distinct(lipid$feature_id)
+      xk <- length(lipids_sig)
+      res_l <- lipid %>%
+        dplyr::summarise(
+          Process = dplyr::n_distinct(feature_id),
+          Overlap = sum(feature_id %in% lipids_sig),
+          Overlap_Compounds = paste(sort(feature_id[feature_id %in% lipids_sig]), collapse = "/"),
+          .by = Broad_Group
+        ) %>%
+        dplyr::mutate(
+          omics = "L", GO_term = Broad_Group, All = xn, Input = xk,
+          Pvalue = stats::phyper(Overlap - 1, Process, xn - Process, xk, lower.tail = FALSE),
+          `Fold Enrichment` = (Overlap / xk) / (Process / xn)
+        ) %>%
+        dplyr::filter(Overlap > 3) %>%
+        dplyr::mutate(qvalue = if (dplyr::n() > 0) to_q(Pvalue) else numeric(0)) %>%
+        dplyr::select(omics, GO_term, Process, Overlap, All, Input, `Fold Enrichment`, Pvalue, qvalue, Overlap_Compounds)
+    }
+
+    dplyr::bind_rows(res_p, res_m, res_l) %>%
+      dplyr::mutate(!!group_var := g)
+  })
 }

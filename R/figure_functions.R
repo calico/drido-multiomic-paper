@@ -1092,6 +1092,16 @@ docr_ggplot_theme <- function(x_text_angle = 45,
   return(theme_return)
 }
 
+# Tight legend shared by the figure Rmds: small keys/text and no margins around the legend box;
+# add to any plot that shows a legend (+ legend_compact, or & legend_compact for patchworks)
+legend_compact <- ggplot2::theme(
+  legend.key.size = ggplot2::unit(6, "pt"),
+  legend.text = ggplot2::element_text(size = 5),
+  legend.spacing.y = ggplot2::unit(1, "pt"),
+  legend.margin = ggplot2::margin(0, 0, 0, 0),
+  legend.box.spacing = ggplot2::unit(2, "pt")
+)
+
 
 # ggplot line for volcano plots and other scatter plots
 docr_ggplot_line <- function(x = NULL,
