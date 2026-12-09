@@ -119,7 +119,7 @@ n_sims <- 2000
 boot_use <- TRUE
 boot_ci_type <- "perc"
 
-med_folder <- "diet_bw_compound_mediation_20261105"
+med_folder <- "diet_bw_compound_mediation_20261211"
 seed_use <- 212
 
 ### Start loop ----
