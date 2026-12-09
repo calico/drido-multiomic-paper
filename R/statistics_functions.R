@@ -57,28 +57,31 @@ lmer_multi_formula <- function(data_use,
   # If there is no data or if data is only present in < n_sample_threshold
   # percent of n_samples, skip modeling
   if (nrow(dfx) == 0) {
-    if (verbose) print(paste0(
-      "For feature_id ", feature_id_test,
-      ", skipping modeling; no data points"
-    ))
+    if (verbose) {
+      print(paste0(
+        "For feature_id ", feature_id_test,
+        ", skipping modeling; no data points"
+      ))
+    }
     return(da)
   }
   if (!is.null(n_samples)) {
     if (nrow(dfx) < n_samples * n_sample_threshold) {
-      if (verbose) print(paste0(
-        "For feature_id ", feature_id_test,
-        paste0(
-          ", skipping modeling; data present in < ",
-          as.character(n_sample_threshold * 100), " % of samples"
-        )
-      ))
+      if (verbose) {
+        print(paste0(
+          "For feature_id ", feature_id_test,
+          paste0(
+            ", skipping modeling; data present in < ",
+            as.character(n_sample_threshold * 100), " % of samples"
+          )
+        ))
+      }
       return(da)
     }
   }
 
   # Run analysis through all formulas
   for (f_use in forms_to_test) {
-
     for (v in all.vars(as.formula(f_use))) {
       if (v %in% colnames(dfx) && (all(is.na(dfx[[v]])) || length(unique(na.omit(dfx[[v]]))) < 2)) {
         f_use <- gsub(paste0(v, " \\+"), "", f_use)
@@ -97,10 +100,12 @@ lmer_multi_formula <- function(data_use,
         dfx_complete <- tidyr::drop_na(dfx, dplyr::any_of(formula_vars))
         if (length(unique(dfx_complete$mouse_id)) >= nrow(dfx_complete)) {
           f_use <- gsub("mouse_id", "generation_wave", f_use)
-          if (verbose) print(paste0(
-            "For feature_id ", feature_id_test, ", formula ",
-            f_use, ", random intercept changed to generation_wave"
-          ))
+          if (verbose) {
+            print(paste0(
+              "For feature_id ", feature_id_test, ", formula ",
+              f_use, ", random intercept changed to generation_wave"
+            ))
+          }
         }
       }
 
@@ -118,31 +123,32 @@ lmer_multi_formula <- function(data_use,
       # P-values derived from the lmerTest library
       dfc <- as.data.frame(coef(summary(model1)))
       colnames(dfc) <- c("coef", "se_coef", "df", "t_value", "p_value_coef")
-      
-      
+
+
       # Test effect of entire fixed term (type II ignores interaction effects)
       type_use <- if (grepl("baseline", f_use)) "III" else "II"
       ftest_df <- anova(model1, type = type_use) %>%
         as.data.frame() %>%
         tibble::rownames_to_column(var = "anova_term") %>%
-        dplyr::select(anova_term, sum_sq = `Sum Sq`, 
-                      F_value = `F value`, p_value_anova = `Pr(>F)`)
-      
+        dplyr::select(anova_term,
+          sum_sq = `Sum Sq`,
+          F_value = `F value`, p_value_anova = `Pr(>F)`
+        )
+
       # Map each coefficient to its parent term
       term_mapping <- model.matrix(model1) %>%
         attr("assign") %>%
         setNames(colnames(model.matrix(model1))) %>%
         tibble::enframe(name = "model_term", value = "term_idx") %>%
-        dplyr::filter(term_idx > 0) %>%  # drop intercept
+        dplyr::filter(term_idx > 0) %>% # drop intercept
         dplyr::mutate(anova_term = attr(terms(model1), "term.labels")[term_idx]) %>%
         dplyr::select(model_term, anova_term)
-      
+
       # Add other information that we want in DA dataframe
       dfc <- dfc %>%
         tibble::rownames_to_column(var = "model_term") %>%
         dplyr::left_join(term_mapping, by = "model_term") %>%
         dplyr::left_join(ftest_df, by = "anova_term")
-      
     } else if (model_type == "simple") {
       # Run simple linear model on data subset, for each formula
       model1 <- stats::lm(formula = f_use, data = dfx)
@@ -150,15 +156,14 @@ lmer_multi_formula <- function(data_use,
       # Extract model summary data, including coefficient
       dfc <- as.data.frame(coef(summary(model1)))
       colnames(dfc) <- c("coef", "se_coef", "t_value", "p_value_coef")
-      
+
       dfc <- dfc %>%
         tibble::rownames_to_column(var = "model_term")
-        
     } else {
       if (verbose) print("'model_type' must be one of 'mixed' or 'simple'; skipping modeling")
       return(da)
     }
-    
+
     # Add other information that we want in DA dataframe
     dfc <- dfc %>%
       dplyr::mutate(
@@ -171,113 +176,12 @@ lmer_multi_formula <- function(data_use,
       dplyr::select(tidyselect::any_of(c(
         "feature_id", "model_term", "model",
         "coef", "se_coef", "sqrt_sigma", "p_value_coef",
-        "t_value", "AIC", "anova_term", "sum_sq", "p_value_anova", "F_value")
-      )
-      )
+        "t_value", "AIC", "anova_term", "sum_sq", "p_value_anova", "F_value"
+      )))
 
     # Bind with results from other models
     da <- da %>%
       dplyr::bind_rows(dfc)
-  }
-
-  return(da)
-}
-
-
-#' ANOVA modeling for variance partitioning
-#'
-#' @description
-#' This function runs \code{anova()} on one or more formulas to determine the
-#' percent variance explained by each variable.
-#'
-#' @param data_use a dataframe with \code{value_var} numeric values
-#' corresponding to the feature identified by \code{feature_id_test},
-#' containing columns associated with covariates in \code{forms_to_test}
-#' @param feature_id_test name of feature being tested. This is not a string
-#' for filtering, but is used for print messages during model running.
-#' Helpful when model fitting features in parallel
-#' @param forms_to_test formulates to test, as character vector. Only
-#' include covariates to the right of the tilde
-#' @param value_var column names of dependent values, as a string. Defaults to
-#' \code{norm_abundance} and is pasted to the left of the tilde in the formula
-#' @param n_min minimum number of unique samples required to run ANOVA
-#' @param model_type type of model to run, one of \code{"mixed"} for
-#' \code{lmer()} fit, or \code{"simple"} for \code{lm()} fit
-#' @param per_exp_var variable on which to calculate the percent of variance
-#' explained, one of \code{"Sum Sq"} for net sum of squares, or
-#' \code{"Mean Sq"} for mean sum of squares for each variable (sum of squares
-#' divided by the degrees of freedom)
-#'
-#' @importFrom magrittr %>%
-#'
-#' @returns a dataframe containing the model terms and percent variance
-#' explained from \code{anova()}
-#'
-#' @export
-anova_multi_formula <- function(data_use,
-                                feature_id_test,
-                                forms_to_test,
-                                value_var = "norm_abundance",
-                                n_min = 100,
-                                model_type = "simple",
-                                per_exp_var = "Sum Sq") {
-  checkmate::assertNumeric(data_use[[value_var]])
-
-  # Initialized empty dataframe
-  da <- data.frame()
-
-  # Drop NA values and assign `norm_abundance` to the value variable
-  dfx <- data_use %>%
-    tidyr::drop_na(!!rlang::sym(value_var)) %>%
-    dplyr::mutate(norm_abundance = scale(!!rlang::sym(value_var), scale = F, center = T))
-
-  # If there is no data or if data is only present in < n_min samples, skip modeling
-  if (nrow(dfx) == 0 || nrow(dfx) < n_min) {
-    print(paste0("For feature_id ", feature_id_test, ", skipping modeling; not enough data points"))
-    return(da)
-  }
-
-  # DOCR specific check
-  if ("diet" %in% colnames(dfx)) {
-    if (length(unique(dfx$diet)) < 5) {
-      print(paste0("For feature_id ", feature_id_test, ", skipping modeling; < 5 diets represented"))
-      return(da)
-    }
-  }
-
-  # Run Variance analysis
-  for (f in forms_to_test) {
-    # Properly format equation
-    if (!grepl("~", f)) {
-      f_use <- paste0("norm_abundance ~ ", f)
-    } else {
-      f_use <- paste0("norm_abundance ", f)
-    }
-
-    # Run linear model on data subset, and run anova to determine percent
-    # of variance explained. The variance can be decomposed on the linear mixed
-    # effect model as well, but the residual variance cannot be extracted
-    if (model_type == "simple") {
-      anova_model <- stats::anova(stats::lm(formula = f_use, data = dfx))
-    } else if (model_type == "mixed") {
-      anova_model <- stats::anova(lme4::lmer(formula = f_use, data = dfx))
-    } else {
-      stop("model_type must be one of `simple` for lm() linear model, or `mixed` for lmer() mixed effects model")
-    }
-
-    ss <- anova_model[[per_exp_var]]
-    percent_explained <- anova_model %>%
-      dplyr::bind_cols(PerExp = ss / sum(ss) * 100) %>%
-      as.data.frame() %>%
-      tibble::rownames_to_column("model_term") %>%
-      dplyr::mutate(
-        model = .env$f,
-        feature_id = .env$feature_id_test
-      )
-
-    # Bind with results from other models
-    da <- da %>%
-      dplyr::bind_rows(percent_explained)
   }
 
   return(da)
@@ -441,328 +345,6 @@ docr_check_factors <- function(df) {
 }
 
 
-#' Extract summary statistics from DOCR mediation test
-#'
-#' @description
-#' This is function runs an \code{lm()} for all mediation tests
-#' and extract summary statistics and AIC, tryCatch-wrapped for
-#' error handling
-#'
-#' @param df a dataframe with columns corresponding to necessary variables
-#' @param form a n \code{lm()} formula
-#' @param mt the model type as string, for identification and sorting
-#'
-#' @returns a dataframe
-#'
-#' @export
-docr_lm_med_test <- function(df,
-                             form,
-                             mt) {
-  return_data <- tryCatch(
-    expr = {
-      model1 <- lm(as.formula(form), data = df)
-      model1_data <- as.data.frame(summary(model1)$coef)
-      colnames(model1_data) <- c("coef", "se_coef", "t-stat", "p_value_coef")
-      model1_data$model_term <- row.names(model1_data)
-      model1_data <- model1_data %>%
-        dplyr::mutate(
-          model = form,
-          model_type = mt,
-          df = df.residual(model1),
-          AIC = AIC(model1)
-        )
-
-      return(model1_data)
-    }, error = function(e) {
-      return(data.frame())
-    }
-  )
-
-  return(return_data)
-}
-
-
-#' Systemically run all DOCR mediation tests
-#'
-#' @description
-#' This is function wraps \code{docr_lm_med_test()} for all mediation tests,
-#' organizes dataframe, and computes mediation test
-#'
-#' @param data_use a dataframe with columns corresponding to necessary variables
-#' @param outcome_var column name for outcome variable of interest, as as string
-#' @param intervention_var column name for intervention variable of interest, as as string
-#' @param mediation_var column name for mediation variable of interest, as as string
-#' @param co_vars column name(s) for covariate variables to adjust for, as a string
-#' @param n_samples number of samples in experiment
-#' @param n_sample_percent minimum percent of \code{n_samples} that are non-missing
-#' that are required to run model
-#'
-#' @returns a dataframe of all outcome results
-#'
-#' @export
-docr_lm_sobel_mediation_test <- function(data_use,
-                                         outcome_var,
-                                         intervention_var,
-                                         mediation_var,
-                                         co_vars,
-                                         n_samples,
-                                         n_sample_percent = 0.1) {
-  # Input validation
-  if (!is.data.frame(data_use)) {
-    stop("data_use must be a data.frame")
-  }
-
-  if (!all(c(outcome_var, intervention_var, mediation_var, co_vars) %in% names(data_use))) {
-    stop("All specified variables must exist in data_use")
-  }
-
-  # Clean data for mediation variable
-  data_use <- data_use %>%
-    tidyr::drop_na(rlang::sym(mediation_var))
-
-  # Early return if insufficient data for mediation variable
-  min_sample_size <- n_samples * n_sample_percent
-  if (nrow(data_use) == 0 || nrow(data_use) < min_sample_size) {
-    return(data.frame())
-  }
-
-  all_outcome_results <- data.frame()
-
-  for (ov in outcome_var) {
-    data_current <- data_use %>%
-      tidyr::drop_na(rlang::sym(ov))
-
-    # Skip if insufficient data for this outcome variable
-    if (nrow(data_current) == 0 || nrow(data_current) < min_sample_size) {
-      next
-    }
-
-    # Filter covariates to only include those with variation
-    co_vars_use <- co_vars[sapply(co_vars, function(cv) {
-      length(unique(data_current[[cv]])) > 1
-    })]
-
-    # Create covariate string
-    cov_string <- if (length(co_vars_use) > 0) {
-      paste(" +", paste(co_vars_use, collapse = " + "))
-    } else {
-      ""
-    }
-
-    # Model formulas
-    f2 <- paste0(mediation_var, " ~ ", intervention_var, cov_string)
-    f3 <- paste0(ov, " ~ ", intervention_var, cov_string)
-    f4 <- paste0(ov, " ~ ", intervention_var, " + ", mediation_var, cov_string)
-
-    # Fit models with error handling
-    models <- list(
-      m2 = tryCatch(docr_lm_med_test(df = data_current, form = f2, mt = "Intervention>Mediator"),
-        error = function(e) data.frame()
-      ),
-      m3 = tryCatch(docr_lm_med_test(df = data_current, form = f3, mt = "Intervention>Outcome"),
-        error = function(e) data.frame()
-      ),
-      m4 = tryCatch(docr_lm_med_test(df = data_current, form = f4, mt = "Intervention+Mediator>Outcome"),
-        error = function(e) data.frame()
-      )
-    )
-
-    # Check if any models failed
-    if (any(sapply(models, function(x) nrow(x) == 0))) {
-      next
-    }
-
-    # Determine intervention variable terms
-    intervention_vars <- if (is.character(data_current[[intervention_var]]) || is.factor(data_current[[intervention_var]])) {
-      paste0(intervention_var, levels(as.factor(data_current[[intervention_var]])))
-    } else {
-      intervention_var
-    }
-
-    # Extract coefficients for Sobel test
-    sobel_results <- docr_extract_sobel_med_effects(
-      models,
-      intervention_vars,
-      mediation_var
-    )
-
-    # Add metadata to results
-    if (nrow(sobel_results) > 0) {
-      sobel_results$outcome_var <- ov
-      sobel_results$mediation_var <- mediation_var
-      sobel_results$intervention_var <- intervention_var
-      sobel_results$n_obs <- nrow(data_current)
-
-      all_outcome_results <- dplyr::bind_rows(
-        all_outcome_results,
-        sobel_results
-      )
-    }
-
-    # Explicit garbage collection
-    rm(data_current, models)
-    invisible(gc())
-  }
-
-  return(all_outcome_results)
-}
-
-# Helper function to extract all mediation effects
-docr_extract_sobel_med_effects <- function(models,
-                                           intervention_vars,
-                                           mediation_var) {
-  m2 <- models$m2 # Intervention -> Mediator
-  m3 <- models$m3 # Intervention -> Outcome (total effect)
-  m4 <- models$m4 # Intervention + Mediator -> Outcome
-
-  # Extract path a coefficients (intervention -> mediator)
-  path_a <- m2 %>%
-    dplyr::filter(model_term %in% intervention_vars) %>%
-    dplyr::select(model_term, coef, se_coef, p_value_coef) %>%
-    dplyr::rename(a_coeff = coef, a_se = se_coef, a_p = p_value_coef)
-
-  # Extract path b coefficient (mediator -> outcome, controlling for intervention)
-  path_b <- m4 %>%
-    dplyr::filter(model_term == mediation_var) %>%
-    dplyr::select(coef, se_coef, p_value_coef) %>%
-    dplyr::rename(b_coeff = coef, b_se = se_coef, b_p = p_value_coef)
-
-  # Extract total effect (c path: intervention -> outcome without mediator)
-  total_effect <- m3 %>%
-    dplyr::filter(model_term %in% intervention_vars) %>%
-    dplyr::select(model_term, coef, se_coef, p_value_coef) %>%
-    dplyr::rename(total_effect = coef, total_se = se_coef, total_p = p_value_coef)
-
-  # Extract direct effect (c' path: intervention -> outcome controlling for mediator)
-  direct_effect <- m4 %>%
-    dplyr::filter(model_term %in% intervention_vars) %>%
-    dplyr::select(model_term, coef, se_coef, p_value_coef) %>%
-    dplyr::rename(direct_effect = coef, direct_se = se_coef, direct_p = p_value_coef)
-
-  # Check if we have the required coefficients
-  if (nrow(path_a) == 0 || nrow(path_b) == 0 || nrow(total_effect) == 0 || nrow(direct_effect) == 0) {
-    return(data.frame())
-  }
-
-  # Merge all effects by intervention term
-  all_effects <- path_a %>%
-    dplyr::left_join(total_effect, by = "model_term") %>%
-    dplyr::left_join(direct_effect, by = "model_term") %>%
-    dplyr::mutate(
-      # Add path b coefficients (same for all intervention terms)
-      b_coeff = path_b$b_coeff[1],
-      b_se = path_b$b_se[1],
-      b_p = path_b$b_p[1],
-      # Calculate indirect effect and Sobel test
-      indirect_effect = a_coeff * b_coeff,
-      sobel_se = sqrt(a_se^2 * b_coeff^2 + b_se^2 * a_coeff^2),
-      sobel_Z_stat = indirect_effect / sobel_se,
-      sobel_p = 2 * pnorm(-abs(sobel_Z_stat)),
-      # Calculate proportion mediated (indirect/total)
-      prop_mediated = ifelse(total_effect != 0, indirect_effect / total_effect, NA)
-    ) %>%
-    dplyr::select(
-      model_term,
-      # Path coefficients
-      a_coeff, a_se, a_p, # Intervention -> Mediator
-      b_coeff, b_se, b_p, # Mediator -> Outcome
-      # Effects
-      total_effect, total_se, total_p, # Total effect (c)
-      direct_effect, direct_se, direct_p, # Direct effect (c')
-      indirect_effect, sobel_se, sobel_p, # Indirect effect (a*b)
-      sobel_Z_stat, # Sobel Z statistic
-      prop_mediated
-    ) # Proportion mediated
-
-  return(all_effects)
-}
-
-
-docr_sobel_mediation <- function(data_use,
-                                 outcome_var,
-                                 intervention_var,
-                                 mediation_var,
-                                 co_vars_a = character(0),
-                                 co_vars_total = character(0),
-                                 co_vars_direct = character(0),
-                                 min_samples = 10) {
-  if (!is.data.frame(data_use)) {
-    stop("data_use must be a data.frame")
-  }
-
-  all_vars <- unique(c(outcome_var, intervention_var, mediation_var,
-                        co_vars_a, co_vars_total, co_vars_direct))
-  missing_vars <- setdiff(all_vars, names(data_use))
-  if (length(missing_vars) > 0) {
-    stop("Missing variables in data_use: ", paste(missing_vars, collapse = ", "))
-  }
-
-  data_use <- data_use %>%
-    tidyr::drop_na(rlang::sym(mediation_var))
-
-  if (nrow(data_use) < min_samples) {
-    return(data.frame())
-  }
-
-  filter_covars <- function(cv, df) {
-    cv[sapply(cv, function(v) v %in% colnames(df) && length(unique(df[[v]])) > 1)]
-  }
-
-  make_cov_string <- function(cv) {
-    if (length(cv) > 0) paste(" +", paste(cv, collapse = " + ")) else ""
-  }
-
-  all_outcome_results <- data.frame()
-
-  for (ov in outcome_var) {
-    data_current <- data_use %>%
-      tidyr::drop_na(rlang::sym(ov))
-
-    if (nrow(data_current) < min_samples) next
-
-    cv_a <- filter_covars(co_vars_a, data_current)
-    cv_total <- filter_covars(co_vars_total, data_current)
-    cv_direct <- filter_covars(co_vars_direct, data_current)
-
-    # Path a: intervention -> mediator
-    f2 <- paste0(mediation_var, " ~ ", intervention_var, make_cov_string(cv_a))
-    # Total effect: intervention -> outcome
-    f3 <- paste0(ov, " ~ ", intervention_var, make_cov_string(cv_total))
-    # Direct + path b: intervention + mediator -> outcome
-    f4 <- paste0(ov, " ~ ", intervention_var, " + ", mediation_var, make_cov_string(cv_direct))
-
-    models <- list(
-      m2 = tryCatch(docr_lm_med_test(df = data_current, form = f2, mt = "Intervention>Mediator"),
-        error = function(e) data.frame()),
-      m3 = tryCatch(docr_lm_med_test(df = data_current, form = f3, mt = "Intervention>Outcome"),
-        error = function(e) data.frame()),
-      m4 = tryCatch(docr_lm_med_test(df = data_current, form = f4, mt = "Intervention+Mediator>Outcome"),
-        error = function(e) data.frame())
-    )
-
-    if (any(sapply(models, function(x) nrow(x) == 0))) next
-
-    intervention_vars <- if (is.character(data_current[[intervention_var]]) || is.factor(data_current[[intervention_var]])) {
-      paste0(intervention_var, levels(as.factor(data_current[[intervention_var]])))
-    } else {
-      intervention_var
-    }
-
-    sobel_results <- docr_extract_sobel_med_effects(models, intervention_vars, mediation_var)
-
-    if (nrow(sobel_results) > 0) {
-      sobel_results$outcome_var <- ov
-      sobel_results$mediation_var <- mediation_var
-      sobel_results$intervention_var <- intervention_var
-      sobel_results$n_obs <- nrow(data_current)
-      all_outcome_results <- dplyr::bind_rows(all_outcome_results, sobel_results)
-    }
-  }
-
-  return(all_outcome_results)
-}
-
-
 # Summarize a vector of mediate() simulation/bootstrap draws for a derived
 # effect, using the same rules mediate() applies to its own effects: BCa
 # (mediate()'s implementation) or percentile CI, and
@@ -789,7 +371,7 @@ mediation_sims_summary <- function(sims, est, bca = FALSE, conf_level = 0.95) {
 #' Counterfactual (natural direct/indirect effect) mediation, via `mediation`
 #'
 #' @description
-#' Replaces \code{docr_sobel_mediation()}'s product-of-coefficients + Sobel
+#' Replaces the earlier (removed) product-of-coefficients + Sobel
 #' test with Imai/Keele/Tingley's counterfactual mediation framework
 #' (\code{mediation::mediate()}). The outcome model includes an
 #' intervention x mediator interaction, so the mediator's effect on the
@@ -967,6 +549,9 @@ docr_counterfactual_mediation <- function(data_use,
         prop_mediated_avg = s$n.avg, prop_mediated_avg_lo = s$n.avg.ci[1], prop_mediated_avg_hi = s$n.avg.ci[2], prop_mediated_avg_p = s$n.avg.p,
         row.names = NULL
       )
+      # Sim-based p of 0 means no draws crossed 0; floor at two-sided add-one bound 2/(n_sims + 1)
+      p_cols <- grep("_p$", names(result_row), value = TRUE)
+      result_row[p_cols] <- lapply(result_row[p_cols], function(p) pmax(p, 2 / (n_sims + 1)))
       result_row$outcome_var <- ov
       result_row$mediation_var <- mediation_var
       result_row$intervention_var <- intervention_var
@@ -1143,7 +728,6 @@ docr_gam_process <- function(mt,
       # Create residual data list
       all_residual_data[[paste(gm, tu, sep = ":")]] <- res1$residuals %>%
         as.data.frame()
-
     } # End term for-loop
   } # End model for-loop
 
@@ -1164,7 +748,7 @@ docr_elastic_train_test_parse <- function(final_data,
     "mouse_id", "fasting", "bw_test", "diet",
     "age_days", "surv_days"
   ), colnames(final_data))
-  family = match.arg(family)
+  family <- match.arg(family)
 
   # make metabolite matrix
   X_metabo_matrix_initial <- final_data %>%
@@ -1380,9 +964,9 @@ docr_elastic_model_fit <- function(i,
                                    family = c("cox", "gaussian"),
                                    type_measure = c("default", "C", "mse", "deviance") # default is partial likelihood
 ) {
-    type_measure <- match.arg(type_measure)
-    family <- match.arg(family)
-    bootstrap_lamdba <- match.arg(bootstrap_lamdba)
+  type_measure <- match.arg(type_measure)
+  family <- match.arg(family)
+  bootstrap_lamdba <- match.arg(bootstrap_lamdba)
 
   if (bootstrap) {
     boot_idx <- sample(nrow(X_data), replace = TRUE)
@@ -1408,10 +992,10 @@ docr_elastic_model_fit <- function(i,
     if (rownames(coef_vec)[1] == "(Intercept)") coef_vec <- coef_vec[-1, , drop = FALSE]
     return(as.numeric(coef_vec))
   }
-    
-    if (family %in% c("gaussian") && type_measure == "C") {
-      type_measure = "default"
-    }
+
+  if (family %in% c("gaussian") && type_measure == "C") {
+    type_measure <- "default"
+  }
 
   cv_model <- cv.glmnet(
     x = X_data,
@@ -1432,326 +1016,4 @@ docr_elastic_model_fit <- function(i,
   } else {
     return(cv_model)
   }
-}
-
-
-
-docr_regularization_paths <- function(model_fit,
-                                      name_conversion_use,
-                                      highlight_var = NULL,
-                                      ylim = NULL,
-                                      plot_title = "LASSO Regularization Path") {
-
-  lambda_min <- model_fit$lambda.min
-  lambda_1se <- model_fit$lambda.1se
-
-  # Classify variables by selection threshold
-  coef_at_min <- coef(model_fit, s = "lambda.min")
-  coef_at_1se <- coef(model_fit, s = "lambda.1se")
-  vars_min <- setdiff(rownames(coef_at_min)[coef_at_min[,1] != 0], "(Intercept)")
-  vars_1se <- setdiff(rownames(coef_at_1se)[coef_at_1se[,1] != 0], "(Intercept)")
-  vars_min_only <- setdiff(vars_min, vars_1se)
-
-  # Build coefficient paths with names joined once
-  beta_matrix <- as.matrix(model_fit$glmnet.fit$beta)
-  lambda_seq <- model_fit$glmnet.fit$lambda
-
-  paths <- beta_matrix %>%
-    as.data.frame() %>%
-    tibble::rownames_to_column("variable") %>%
-    tidyr::pivot_longer(-variable, names_to = "step", values_to = "coefficient") %>%
-    dplyr::mutate(
-      step_idx = as.integer(gsub("^s", "", step)) + 1L,
-      log_lambda = log(lambda_seq[step_idx])
-    ) %>%
-    dplyr::select(-step, -step_idx) %>%
-    dplyr::group_by(variable) %>%
-    dplyr::filter(any(coefficient != 0)) %>%
-    dplyr::ungroup() %>%
-    dplyr::mutate(
-      feature_id = gsub("^`|`$", "", variable),
-      group = dplyr::case_when(
-        variable %in% vars_1se ~ "1se",
-        variable %in% vars_min_only ~ "min_only",
-        TRUE ~ "other"
-      )
-    ) %>%
-    dplyr::left_join(name_conversion_use, by = "feature_id") %>%
-    dplyr::mutate(name_use = dplyr::coalesce(name_use, feature_id))
-
-  # Labels at 90% of final value, post-stabilization
-  final_values <- data.frame(
-    variable = rownames(coef_at_min),
-    final_coef = as.numeric(coef_at_min[, 1])
-  ) %>% dplyr::filter(final_coef != 0)
-
-  # Identify which variables to label and assign evenly-spaced x positions
-  label_vars <- paths %>%
-    dplyr::filter(group %in% c("1se", "min_only")) %>%
-    dplyr::inner_join(final_values, by = "variable") %>%
-    dplyr::filter(coefficient != 0) %>%
-    dplyr::mutate(dist = abs(coefficient - 0.9 * final_coef)) %>%
-    dplyr::group_by(variable) %>%
-    dplyr::slice_min(dist, n = 1, with_ties = FALSE) %>%
-    dplyr::ungroup() %>%
-    dplyr::select(variable, group, name_use) %>%
-    dplyr::left_join(
-      paths %>%
-        dplyr::filter(coefficient != 0) %>%
-        dplyr::group_by(variable) %>%
-        dplyr::slice_max(log_lambda, n = 1, with_ties = FALSE) %>%
-        dplyr::ungroup() %>%
-        dplyr::select(variable, orig_x = log_lambda),
-      by = "variable"
-    )
-
-  x_range <- range(paths$log_lambda)
-  x_pad <- diff(x_range) * 0.1
-  if (nrow(label_vars) > 1) {
-    label_vars <- label_vars %>%
-      dplyr::arrange(orig_x) %>%
-      dplyr::mutate(target_x = seq(x_range[1] + x_pad, x_range[2] - x_pad,
-                                    length.out = dplyr::n()))
-  } else {
-    label_vars$target_x <- label_vars$orig_x
-  }
-
-  # Anchor each label on its variable's path at the nearest point to target_x
-  labels <- label_vars %>%
-    dplyr::mutate(label_id = dplyr::row_number()) %>%
-    dplyr::left_join(
-      paths %>% dplyr::select(variable, log_lambda, coefficient),
-      by = "variable", relationship = "many-to-many"
-    ) %>%
-    dplyr::mutate(x_dist = abs(log_lambda - target_x)) %>%
-    dplyr::group_by(label_id) %>%
-    dplyr::slice_min(x_dist, n = 1, with_ties = FALSE) %>%
-    dplyr::ungroup() %>%
-    dplyr::select(variable, coefficient, log_lambda, group, name_use)
-
-  # Lambda label y-position: use ylim if supplied, otherwise data range
-  label_y <- if (!is.null(ylim)) ylim[2] * 0.95 else max(paths$coefficient) * 0.95
-
-  # Build plot
-  if (!is.null(highlight_var)) {
-    hl_pattern <- paste0("^`?(", paste(highlight_var, collapse = "|"), ")`?$")
-    hl_data <- paths %>% dplyr::filter(grepl(hl_pattern, variable))
-    bg_data <- paths %>% dplyr::filter(!variable %in% unique(hl_data$variable))
-
-    hl_labels <- labels %>% dplyr::filter(variable %in% unique(hl_data$variable))
-    # Fallback for variables that never stabilize: use rightmost point
-    missing <- setdiff(unique(hl_data$variable), hl_labels$variable)
-    if (length(missing) > 0) {
-      hl_labels <- dplyr::bind_rows(hl_labels,
-        hl_data %>%
-          dplyr::filter(variable %in% missing) %>%
-          dplyr::group_by(variable) %>%
-          dplyr::slice_min(log_lambda, n = 1) %>%
-          dplyr::ungroup() %>%
-          dplyr::select(variable, coefficient, log_lambda, group, name_use)
-      )
-    }
-
-    color_map <- c("1se" = "red", "min_only" = "#2166AC", "other" = "black")
-    y_range <- diff(range(paths$coefficient))
-
-    g <- ggplot() +
-      geom_line(data = bg_data,
-                aes(x = log_lambda, y = coefficient, group = variable),
-                color = "grey85", alpha = 0.2) +
-      geom_line(data = hl_data,
-                aes(x = log_lambda, y = coefficient,
-                    group = variable, color = group),
-                linewidth = 1.2) +
-      scale_color_manual(values = color_map, guide = "none") +
-      geom_vline(xintercept = log(lambda_min), linetype = "dashed") +
-      geom_vline(xintercept = log(lambda_1se), linetype = "dotted") +
-      annotate("text", x = log(lambda_min), y = label_y,
-               label = "lambda*'.min'", parse = TRUE,
-               vjust = -0.5, hjust = -0.1, size = 3,
-               color = "#2166AC") +
-      annotate("text", x = log(lambda_1se), y = label_y,
-               label = "lambda*'.1se'", parse = TRUE,
-               vjust = -0.5, hjust = -0.1, size = 3,
-               color = "red") +
-      ggrepel::geom_text_repel(
-        data = hl_labels,
-        aes(x = log_lambda, y = coefficient, label = name_use, color = group),
-        size = 4, hjust = 0, segment.size = 0.3,
-        nudge_y = ifelse(hl_labels$coefficient > 0, 1, -1) * y_range * 0.1,
-        force = 2, max.overlaps = Inf) +
-      labs(x = expression(log(lambda)), y = "Coefficient",
-           title = plot_title,
-           subtitle = paste0("Regularization Path: ",
-                          paste(hl_labels$name_use, collapse = ", "))) +
-      theme_classic()
-  } else {
-    y_range <- diff(range(paths$coefficient))
-
-    g <- ggplot() +
-      geom_line(data = paths %>% dplyr::filter(group == "other"),
-                aes(x = log_lambda, y = coefficient, group = variable),
-                color = "grey70", alpha = 0.3) +
-      geom_line(data = paths %>% dplyr::filter(group == "min_only"),
-                aes(x = log_lambda, y = coefficient, group = variable),
-                color = "#2166AC", linewidth = 0.5) +
-      geom_line(data = paths %>% dplyr::filter(group == "1se"),
-                aes(x = log_lambda, y = coefficient, group = variable),
-                color = "red", linewidth = 0.5) +
-      geom_vline(xintercept = log(lambda_min), linetype = "dashed") +
-      geom_vline(xintercept = log(lambda_1se), linetype = "dotted") +
-      annotate("text", x = log(lambda_min), y = label_y,
-               label = "lambda*'.min'", parse = TRUE,
-               vjust = -0.5, hjust = -0.1, size = 3,
-               color = "#2166AC") +
-      annotate("text", x = log(lambda_1se), y = label_y,
-               label = "lambda*'.1se'", parse = TRUE,
-               vjust = -0.5, hjust = -0.1, size = 3,
-               color = "red") +
-      ggrepel::geom_text_repel(
-        data = labels,
-        aes(x = log_lambda, y = coefficient, label = name_use, color = group),
-        size = 3,
-        hjust = 0, segment.size = 0.3,
-        nudge_y = ifelse(labels$coefficient > 0, 1, -1) * y_range * 0.1,
-        force = 2, max.overlaps = Inf) +
-      scale_color_manual(values = c("1se" = "red", "min_only" = "#2166AC"),
-                         guide = "none") +
-      labs(x = expression(log(lambda)), y = "Coefficient",
-           title = plot_title) +
-      theme_classic()
-  }
-
-  if (!is.null(ylim)) {
-    g <- g + coord_cartesian(ylim = ylim)
-  }
-
-  return(g)
-}
-
-
-#' GO enrichment per feature group, for proteins, metabolites, and lipid classes
-#'
-#' @description
-#' Runs the Figure 3 enrichment pipelines once per group: proteins via gene
-#' symbol -> Entrez ID and \code{clusterProfiler::enricher()} against MSigDB M5
-#' (GO) gene sets; metabolites (lipids excluded) via
-#' \code{docr_inchikey_enrichment()} (source \code{R/metab_enrichment_IDSLGOA.R}).
-#' Lipids, which are poorly covered by InChIKey GO sets, are instead tested for
-#' enrichment of their \code{Broad_Group} class with the same hypergeometric
-#' test, fold enrichment, and overlap > 3 rule as IDSL GOA. q-values are
-#' computed as in Figure 3. All use only the tested features
-#' (\code{universe_ids}) of that omics type as background, and a group is
-#' tested per omics type only if it has at least \code{min_n} annotated features.
-#'
-#' @param group_df dataframe with \code{feature_id} and one group per feature
-#' @param group_var name of the grouping column in \code{group_df}, as a string
-#' @param universe_ids feature_ids tested (enrichment background)
-#' @param annotation dataframe with \code{feature_id}, \code{modality}, \code{gene_name}, \code{Broad_Group} (Table S1)
-#' @param inchi_key dataframe with \code{feature_id}, \code{inchi_key}
-#' @param go_names_filepath,go_inchi_key_filepath metabolite GO files for \code{docr_inchikey_enrichment()}
-#' @param min_n minimum annotated features per group and omics type to run enrichment
-#'
-#' @returns dataframe with one row per group x term: group column, omics ("P"/"M"/"L"),
-#'   GO_term, Process, Overlap, All, Input, Fold Enrichment, Pvalue, qvalue, Overlap_Compounds
-#'
-#' @export
-docr_go_enrichment <- function(group_df,
-                               group_var,
-                               universe_ids,
-                               annotation,
-                               inchi_key,
-                               go_names_filepath,
-                               go_inchi_key_filepath,
-                               min_n = 10) {
-  # Proteins: tested proteins with an Entrez ID, and MSigDB M5 GO sets
-  prot <- annotation %>%
-    dplyr::filter(feature_id %in% universe_ids, modality == "proteomics", !is.na(gene_name), gene_name != "") %>%
-    dplyr::mutate(entrez_id = suppressMessages(AnnotationDbi::mapIds(
-      org.Mm.eg.db::org.Mm.eg.db, keys = gene_name, column = "ENTREZID", keytype = "SYMBOL", multiVals = "first"
-    ))) %>%
-    dplyr::filter(!is.na(entrez_id))
-  prot_universe <- unique(prot$entrez_id)
-  term2gene <- msigdbr::msigdbr(species = "mouse", db_species = "MM", collection = "M5") %>%
-    dplyr::select(gs_name, ncbi_gene)
-
-  # Metabolites only (lipids excluded): tested features with an InChIKey (fix the stray byte as in Figure 3)
-  metab_ids <- annotation$feature_id[annotation$modality == "metabolomics"]
-  metab <- inchi_key %>%
-    dplyr::filter(feature_id %in% universe_ids, feature_id %in% metab_ids) %>%
-    dplyr::mutate(inchi_key = gsub("\\xca", "E", inchi_key, useBytes = TRUE))
-  metab_universe <- unique(metab$inchi_key)
-
-  # Lipids: tested lipids with a class, tested for Broad_Group enrichment
-  lipid <- annotation %>%
-    dplyr::filter(feature_id %in% universe_ids, modality == "lipidomics", !is.na(Broad_Group), Broad_Group != "")
-
-  # q-values as in Figure 3, falling back to BH if qvalue() can't estimate pi0 (few tests)
-  to_q <- function(p) {
-    tryCatch(qvalue::qvalue(p, lambda = 0.05, pi0.method = "bootstrap")$qvalues,
-             error = function(e) p.adjust(p, method = "BH"))
-  }
-
-  purrr::map_dfr(unique(as.character(group_df[[group_var]])), function(g) {
-    ids <- group_df$feature_id[as.character(group_df[[group_var]]) == g]
-
-    genes_sig <- unique(prot$entrez_id[prot$feature_id %in% ids])
-    res_p <- NULL
-    if (length(genes_sig) >= min_n) {
-      er <- clusterProfiler::enricher(gene = genes_sig, universe = prot_universe, TERM2GENE = term2gene)
-      if (!is.null(er) && nrow(er@result) > 0) {
-        res_p <- er@result %>%
-          dplyr::transmute(
-            omics = "P", GO_term = Description,
-            Process = as.integer(sub("/.*", "", BgRatio)), Overlap = Count,
-            All = length(prot_universe), Input = length(genes_sig),
-            `Fold Enrichment` = FoldEnrichment, Pvalue = pvalue, qvalue,
-            Overlap_Compounds = geneID
-          )
-      }
-    }
-
-    iks_sig <- unique(metab$inchi_key[metab$feature_id %in% ids])
-    res_m <- NULL
-    if (length(iks_sig) >= min_n) {
-      mr <- docr_inchikey_enrichment(
-        input_inchi_vector = iks_sig, go_names_filepath = go_names_filepath,
-        go_inchi_key_filepath = go_inchi_key_filepath, input_universe = metab_universe
-      )
-      if (!is.null(mr) && nrow(mr) > 0) {
-        res_m <- mr %>%
-          dplyr::transmute(
-            omics = "M", GO_term = GO_name, Process, Overlap, All, Input,
-            `Fold Enrichment`, Pvalue, qvalue = to_q(Pvalue),
-            Overlap_Compounds = gsub("\\|", "/", Overlap_Compounds)
-          )
-      }
-    }
-
-    lipids_sig <- unique(lipid$feature_id[lipid$feature_id %in% ids])
-    res_l <- NULL
-    if (length(lipids_sig) >= min_n) {
-      # Same test as IDSL GOA: hypergeometric P(overlap >= xm), fold enrichment (xm / xk) / (pl / xn)
-      xn <- dplyr::n_distinct(lipid$feature_id)
-      xk <- length(lipids_sig)
-      res_l <- lipid %>%
-        dplyr::summarise(
-          Process = dplyr::n_distinct(feature_id),
-          Overlap = sum(feature_id %in% lipids_sig),
-          Overlap_Compounds = paste(sort(feature_id[feature_id %in% lipids_sig]), collapse = "/"),
-          .by = Broad_Group
-        ) %>%
-        dplyr::mutate(
-          omics = "L", GO_term = Broad_Group, All = xn, Input = xk,
-          Pvalue = stats::phyper(Overlap - 1, Process, xn - Process, xk, lower.tail = FALSE),
-          `Fold Enrichment` = (Overlap / xk) / (Process / xn)
-        ) %>%
-        dplyr::filter(Overlap > 3) %>%
-        dplyr::mutate(qvalue = if (dplyr::n() > 0) to_q(Pvalue) else numeric(0)) %>%
-        dplyr::select(omics, GO_term, Process, Overlap, All, Input, `Fold Enrichment`, Pvalue, qvalue, Overlap_Compounds)
-    }
-
-    dplyr::bind_rows(res_p, res_m, res_l) %>%
-      dplyr::mutate(!!group_var := g)
-  })
 }
