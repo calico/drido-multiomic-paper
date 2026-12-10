@@ -105,7 +105,7 @@ invisible(gc())
 
 # Versions: with and without end-life (PLL > 0.86) cutoff
 pll_cutoffs <- list(
-  with_trim = 0.86,
+ # with_trim = 0.86,
   without_trim = 1
 )
 covars <- c("generation_wave", "fasting", "bl_bw")
@@ -115,11 +115,13 @@ diet_control <- "AL"
 diet_treat_values <- c("1D", "2D", "20", "40")
 
 # same settings as for lifespan
-n_sims <- 2000
+n_sims <- 9999
 boot_use <- TRUE
 boot_ci_type <- "perc"
 
-med_folder <- "diet_bw_compound_mediation_20261211"
+# Fixed run date for output folder and summary file (keeps resume + naming consistent)
+run_date <- "20261210"
+med_folder <- paste0("diet_bw_compound_mediation_", run_date)
 seed_use <- 212
 
 ### Start loop ----
@@ -193,7 +195,7 @@ saveRDS(all_med_test_adj,
   file = file.path(
     local_filepath,
     "inst/extdata",
-    paste0(gsub("-", "", Sys.Date()), "-Mediation-CounterfactualTest-Summary-DietBWCompound.Rds")
+    paste0(run_date, "-Mediation-CounterfactualTest-Summary-DietBWCompound.Rds")
   )
 )
 
